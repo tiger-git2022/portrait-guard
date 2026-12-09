@@ -27,9 +27,14 @@ data class ReleaseInfo(
 
 /** Checks GitHub Releases for a newer build and installs its APK. Release tags look like v1.2.0 (older ones v1.0.<versionCode>). */
 object AppUpdater {
+    private const val PROXY_ORIGIN = "https://gh.19890704.xyz"
+    private const val PROXY_GITHUB_PREFIX = "$PROXY_ORIGIN/github/"
     private const val REPOSITORY = "https://github.com/tiger-git2022/portrait-guard"
+    private const val PROXY_REPOSITORY = "${PROXY_GITHUB_PREFIX}tiger-git2022/portrait-guard"
     private const val UPDATE_MANIFEST_URL = "$REPOSITORY/releases/latest/download/update.json"
+    private const val PROXY_MANIFEST_URL = "$PROXY_REPOSITORY/releases/latest/download/update.json"
     private const val LATEST_RELEASE_URL = "https://api.github.com/repos/tiger-git2022/portrait-guard/releases/latest"
+    private const val PROXY_LATEST_RELEASE_URL = "$PROXY_ORIGIN/api/repos/tiger-git2022/portrait-guard/releases/latest"
     const val AUTO_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000L
 
     fun currentVersionCode(context: Context): Int =
@@ -44,22 +49,28 @@ object AppUpdater {
      * use them up (HTTP 403). Releases from before the manifest existed fall back to the API.
      */
     suspend fun fetchLatest(): ReleaseInfo = withContext(Dispatchers.IO) {
-        fetchManifest() ?: fetchFromApi()
+        try {
+            fetchManifest(PROXY_MANIFEST_URL, PROXY_REPOSITORY) ?: fetchFromApi(PROXY_LATEST_RELEASE_URL, useProxy = true)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            fetchManifest(UPDATE_MANIFEST_URL, REPOSITORY) ?: fetchFromApi(LATEST_RELEASE_URL, useProxy = false)
+        }
     }
 
-    private fun fetchManifest(): ReleaseInfo? {
-        val connection = open(UPDATE_MANIFEST_URL, "application/json")
+    private fun fetchManifest(manifestUrl: String, repository: String): ReleaseInfo? {
+        val connection = open(manifestUrl, "application/json")
         return connection.use {
             when (val code = it.responseCode) {
                 HttpURLConnection.HTTP_NOT_FOUND -> null
-                HttpURLConnection.HTTP_OK -> parseManifest(it.inputStream.bufferedReader().use { r -> r.readText() })
+                HttpURLConnection.HTTP_OK -> parseManifest(it.inputStream.bufferedReader().use { r -> r.readText() }, repository)
                 else -> throw IOException("服务器返回 HTTP $code")
             }
         }
     }
 
     /** update.json: {"tag_name", "body", "apk": {"name", "size", "sha256"}}, written by the release workflow. */
-    private fun parseManifest(body: String): ReleaseInfo {
+    private fun parseManifest(body: String, repository: String = REPOSITORY): ReleaseInfo {
         val json = JSONObject(body)
         val tag = json.getString("tag_name")
         val apk = json.getJSONObject("apk")
@@ -67,7 +78,7 @@ object AppUpdater {
             versionCode = versionCodeOf(tag),
             versionName = tag.removePrefix("v"),
             notes = json.stringOrNull("body").orEmpty().trim(),
-            apkUrl = "$REPOSITORY/releases/download/$tag/${apk.getString("name")}",
+            apkUrl = "$repository/releases/download/$tag/${apk.getString("name")}",
             apkSize = apk.optLong("size", -1L),
             sha256 = apk.stringOrNull("sha256")?.lowercase()?.takeIf { it.length == 64 },
         )
@@ -85,8 +96,8 @@ object AppUpdater {
         return if (major == 1 && minor == 0) patch else major * 10_000_000 + minor * 10_000 + patch
     }
 
-    private fun fetchFromApi(): ReleaseInfo {
-        val json = connect(LATEST_RELEASE_URL, "application/vnd.github+json").use { connection ->
+    private fun fetchFromApi(apiUrl: String, useProxy: Boolean): ReleaseInfo {
+        val json = connect(apiUrl, "application/vnd.github+json").use { connection ->
             JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
         }
         val tag = json.getString("tag_name")
@@ -95,11 +106,17 @@ object AppUpdater {
         val apk = (0 until assets.length()).map(assets::getJSONObject)
             .firstOrNull { it.getString("name").endsWith(".apk", ignoreCase = true) }
             ?: throw IOException("最新发布中没有 APK 文件")
+        val rawUrl = apk.getString("browser_download_url")
+        val apkUrl = if (useProxy && rawUrl.startsWith("https://github.com/")) {
+            PROXY_GITHUB_PREFIX + rawUrl.removePrefix("https://github.com/")
+        } else {
+            rawUrl
+        }
         return ReleaseInfo(
             versionCode = versionCode,
             versionName = tag.removePrefix("v"),
             notes = json.stringOrNull("body").orEmpty().trim(),
-            apkUrl = apk.getString("browser_download_url"),
+            apkUrl = apkUrl,
             apkSize = apk.optLong("size", -1L),
             sha256 = apk.stringOrNull("digest")?.removePrefix("sha256:")?.takeIf { it.length == 64 },
         )
@@ -108,6 +125,21 @@ object AppUpdater {
     /** Downloads the APK into cache/updates, reporting progress in 0..1 (null when the size is unknown). */
     suspend fun download(context: Context, release: ReleaseInfo, onProgress: (Float?) -> Unit): File =
         withContext(Dispatchers.IO) {
+            try {
+                downloadFrom(context, release, release.apkUrl, onProgress)
+            } catch (e: IOException) {
+                if (!release.apkUrl.startsWith(PROXY_GITHUB_PREFIX)) throw e
+                val directUrl = "https://github.com/" + release.apkUrl.removePrefix(PROXY_GITHUB_PREFIX)
+                downloadFrom(context, release, directUrl, onProgress)
+            }
+        }
+
+    private suspend fun downloadFrom(
+        context: Context,
+        release: ReleaseInfo,
+        apkUrl: String,
+        onProgress: (Float?) -> Unit,
+    ): File = withContext(Dispatchers.IO) {
             val dir = File(context.cacheDir, "updates").apply {
                 deleteRecursively()
                 mkdirs()
@@ -115,7 +147,7 @@ object AppUpdater {
             val file = File(dir, "PortraitGuard-${release.versionName}.apk")
             val digest = MessageDigest.getInstance("SHA-256")
             var downloaded = 0L
-            connect(release.apkUrl, "application/octet-stream").use { connection ->
+            connect(apkUrl, "application/octet-stream").use { connection ->
                 val total = connection.contentLengthLong.takeIf { it > 0 } ?: release.apkSize
                 var lastPercent = -1
                 onProgress(null)
