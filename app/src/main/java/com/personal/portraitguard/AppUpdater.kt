@@ -6,15 +6,24 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 data class ReleaseInfo(
     val versionCode: Int,
@@ -36,6 +45,24 @@ object AppUpdater {
     private const val LATEST_RELEASE_URL = "https://api.github.com/repos/tiger-git2022/portrait-guard/releases/latest"
     private const val PROXY_LATEST_RELEASE_URL = "$PROXY_ORIGIN/api/repos/tiger-git2022/portrait-guard/releases/latest"
     const val AUTO_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000L
+    private const val PROXY_MIN_SPEED_BYTES_PER_SEC = 200L * 1024
+    private const val PROXY_SLOW_WARMUP_SECONDS = 8
+    private const val SPEED_WINDOW_SECONDS = 5
+    private const val DIRECT_PROBE_TIMEOUT_MS = 10_000
+    private const val NORMAL_CONNECT_TIMEOUT_MS = 15_000
+    private const val NORMAL_READ_TIMEOUT_MS = 30_000
+
+    private class ProxySlowException(speed: Long) : IOException("Proxy download too slow ($speed B/s)")
+
+    internal fun toDirectGithubUrl(url: String): String? =
+        if (url.startsWith(PROXY_GITHUB_PREFIX)) {
+            "https://github.com/" + url.removePrefix(PROXY_GITHUB_PREFIX)
+        } else {
+            null
+        }
+
+    internal fun shouldAbortSlowProxy(seconds: Int, speedBytesPerSec: Long): Boolean =
+        seconds >= PROXY_SLOW_WARMUP_SECONDS && speedBytesPerSec < PROXY_MIN_SPEED_BYTES_PER_SEC
 
     fun currentVersionCode(context: Context): Int =
         PackageInfoCompat.getLongVersionCode(context.packageManager.getPackageInfo(context.packageName, 0)).toInt()
@@ -125,66 +152,212 @@ object AppUpdater {
     /** Downloads the APK into cache/updates, reporting progress in 0..1 (null when the size is unknown). */
     suspend fun download(context: Context, release: ReleaseInfo, onProgress: (Float?) -> Unit): File =
         withContext(Dispatchers.IO) {
-            try {
-                downloadFrom(context, release, release.apkUrl, onProgress)
-            } catch (e: IOException) {
-                if (!release.apkUrl.startsWith(PROXY_GITHUB_PREFIX)) throw e
-                val directUrl = "https://github.com/" + release.apkUrl.removePrefix(PROXY_GITHUB_PREFIX)
-                downloadFrom(context, release, directUrl, onProgress)
-            }
-        }
-
-    private suspend fun downloadFrom(
-        context: Context,
-        release: ReleaseInfo,
-        apkUrl: String,
-        onProgress: (Float?) -> Unit,
-    ): File = withContext(Dispatchers.IO) {
             val dir = File(context.cacheDir, "updates").apply {
                 deleteRecursively()
                 mkdirs()
             }
             val file = File(dir, "PortraitGuard-${release.versionName}.apk")
-            val digest = MessageDigest.getInstance("SHA-256")
-            var downloaded = 0L
-            connect(apkUrl, "application/octet-stream").use { connection ->
-                val total = connection.contentLengthLong.takeIf { it > 0 } ?: release.apkSize
-                var lastPercent = -1
-                onProgress(null)
-                connection.inputStream.use { input ->
-                    file.outputStream().use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
+            try {
+                val directUrl = toDirectGithubUrl(release.apkUrl)
+                if (directUrl == null) {
+                    downloadToFile(release, release.apkUrl, file, abortIfSlowProxy = false, directProbe = false, onProgress = onProgress)
+                } else {
+                    try {
+                        downloadToFile(release, release.apkUrl, file, abortIfSlowProxy = true, directProbe = false, onProgress = onProgress)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: ProxySlowException) {
+                        // Keep already-downloaded bytes and resume from GitHub directly; if GitHub is unreachable (no VPN),
+                        // return to the proxy without the slow-proxy speed floor so the download still finishes.
+                        try {
+                            downloadToFile(release, directUrl, file, abortIfSlowProxy = false, directProbe = true, onProgress = onProgress)
+                        } catch (directError: CancellationException) {
+                            throw directError
+                        } catch (_: Exception) {
                             ensureActive()
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            output.write(buffer, 0, read)
-                            digest.update(buffer, 0, read)
-                            downloaded += read
-                            if (total > 0) {
-                                val percent = (downloaded * 100 / total).toInt()
-                                if (percent != lastPercent) {
-                                    lastPercent = percent
-                                    onProgress(downloaded.toFloat() / total)
-                                }
+                            downloadToFile(release, release.apkUrl, file, abortIfSlowProxy = false, directProbe = false, onProgress = onProgress)
+                        }
+                    } catch (_: Exception) {
+                        ensureActive()
+                        file.delete()
+                        onProgress(null)
+                        downloadToFile(release, directUrl, file, abortIfSlowProxy = false, directProbe = false, onProgress = onProgress)
+                    }
+                }
+
+                if (release.apkSize > 0 && file.length() != release.apkSize) {
+                    throw IOException("下载不完整，请重试")
+                }
+                if (release.sha256 != null) {
+                    val actualSha256 = sha256Hex(file)
+                    if (!release.sha256.equals(actualSha256, ignoreCase = true)) {
+                        throw IOException("安装包校验失败，请重试")
+                    }
+                }
+                val archive = context.packageManager.getPackageArchiveInfo(file.path, 0)
+                if (archive?.packageName != context.packageName) {
+                    throw IOException("下载的文件不是有效的安装包")
+                }
+                file
+            } catch (e: Throwable) {
+                file.delete()
+                throw e
+            }
+        }
+
+    private suspend fun downloadToFile(
+        release: ReleaseInfo,
+        apkUrl: String,
+        file: File,
+        abortIfSlowProxy: Boolean,
+        directProbe: Boolean,
+        onProgress: (Float?) -> Unit,
+    ) {
+        var retriedAfterRangeError = false
+        while (true) {
+            val saved = if (file.isFile) file.length() else 0L
+            val retryFromStart = downloadOnce(
+                release = release,
+                apkUrl = apkUrl,
+                file = file,
+                saved = saved,
+                abortIfSlowProxy = abortIfSlowProxy,
+                directProbe = directProbe,
+                onProgress = onProgress,
+            )
+            if (!retryFromStart) return
+            if (retriedAfterRangeError) throw IOException("服务器返回 HTTP 416")
+            retriedAfterRangeError = true
+            file.delete()
+            onProgress(null)
+        }
+    }
+
+    private suspend fun downloadOnce(
+        release: ReleaseInfo,
+        apkUrl: String,
+        file: File,
+        saved: Long,
+        abortIfSlowProxy: Boolean,
+        directProbe: Boolean,
+        onProgress: (Float?) -> Unit,
+    ): Boolean = coroutineScope {
+        val bytesThisAttempt = AtomicLong(0L)
+        val abortedForSlowProxy = AtomicBoolean(false)
+        val slowAbortSpeed = AtomicLong(0L)
+        val activeConnRef = AtomicReference<HttpURLConnection?>(null)
+        val cancelHandle = coroutineContext.job.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { activeConnRef.get()?.disconnect() }
+        }
+        val slowWatchdog = if (abortIfSlowProxy) {
+            launch {
+                val samples = ArrayDeque<Long>()
+                var seconds = 0
+                while (true) {
+                    delay(1_000L)
+                    seconds++
+                    samples.addLast(bytesThisAttempt.get())
+                    if (samples.size > SPEED_WINDOW_SECONDS + 1) samples.removeFirst()
+                    if (samples.size <= SPEED_WINDOW_SECONDS) continue
+                    val speed = (samples.last() - samples.first()) / SPEED_WINDOW_SECONDS
+                    if (shouldAbortSlowProxy(seconds, speed)) {
+                        slowAbortSpeed.set(speed)
+                        abortedForSlowProxy.set(true)
+                        runCatching { activeConnRef.get()?.disconnect() }
+                        break
+                    }
+                }
+            }
+        } else {
+            null
+        }
+
+        val connectTimeoutMs = if (directProbe) DIRECT_PROBE_TIMEOUT_MS else NORMAL_CONNECT_TIMEOUT_MS
+        val readTimeoutMs = if (directProbe) DIRECT_PROBE_TIMEOUT_MS else NORMAL_READ_TIMEOUT_MS
+
+        try {
+            var currentUrl = URL(apkUrl)
+            var connection = open(currentUrl.toString(), "application/octet-stream", connectTimeoutMs, readTimeoutMs)
+            activeConnRef.set(connection)
+            var redirects = 0
+            val code: Int
+            while (true) {
+                ensureActive()
+                if (saved > 0) connection.setRequestProperty("Range", "bytes=$saved-")
+                val status = connection.responseCode
+                if (status in 300..399 && redirects < 5) {
+                    val location = connection.getHeaderField("Location") ?: throw IOException("服务器返回 HTTP $status")
+                    connection.disconnect()
+                    currentUrl = URL(currentUrl, location)
+                    connection = open(currentUrl.toString(), "application/octet-stream", connectTimeoutMs, readTimeoutMs)
+                    activeConnRef.set(connection)
+                    redirects++
+                    continue
+                }
+                code = status
+                break
+            }
+
+            if (code == 416 && saved > 0) return@coroutineScope true
+            val append = saved > 0 && code == HttpURLConnection.HTTP_PARTIAL
+            if (code != HttpURLConnection.HTTP_OK && !append) {
+                throw IOException("服务器返回 HTTP $code")
+            }
+
+            val startOffset = if (append) saved else 0L
+            val bodyLength = connection.contentLengthLong
+            val total = if (bodyLength > 0) startOffset + bodyLength else release.apkSize
+            var lastPercent = -1
+            if (startOffset == 0L) onProgress(null)
+            connection.inputStream.use { input ->
+                FileOutputStream(file, append).use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        ensureActive()
+                        if (abortedForSlowProxy.get()) throw ProxySlowException(slowAbortSpeed.get())
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        output.write(buffer, 0, read)
+                        val received = bytesThisAttempt.addAndGet(read.toLong())
+                        val downloaded = startOffset + received
+                        if (total > 0) {
+                            val percent = (downloaded * 100 / total).toInt().coerceIn(0, 100)
+                            if (percent != lastPercent) {
+                                lastPercent = percent
+                                onProgress(downloaded.toFloat() / total)
                             }
                         }
                     }
                 }
-                if (total > 0 && downloaded != total) throw IOException("下载不完整，请重试")
             }
-            val actualSha256 = digest.digest().joinToString("") { "%02x".format(it) }
-            if (release.sha256 != null && !release.sha256.equals(actualSha256, ignoreCase = true)) {
-                file.delete()
-                throw IOException("安装包校验失败，请重试")
+            if (bodyLength > 0 && bytesThisAttempt.get() != bodyLength) {
+                if (abortedForSlowProxy.get()) throw ProxySlowException(slowAbortSpeed.get())
+                throw IOException("下载不完整，请重试")
             }
-            val archive = context.packageManager.getPackageArchiveInfo(file.path, 0)
-            if (archive?.packageName != context.packageName) {
-                file.delete()
-                throw IOException("下载的文件不是有效的安装包")
-            }
-            file
+            false
+        } catch (e: IOException) {
+            ensureActive()
+            if (abortedForSlowProxy.get()) throw ProxySlowException(slowAbortSpeed.get())
+            throw e
+        } finally {
+            slowWatchdog?.cancel()
+            cancelHandle.dispose()
+            runCatching { activeConnRef.get()?.disconnect() }
         }
+    }
+
+    private fun sha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
 
     fun canInstallPackages(context: Context): Boolean = context.packageManager.canRequestPackageInstalls()
 
@@ -203,10 +376,15 @@ object AppUpdater {
         )
     }
 
-    private fun open(url: String, accept: String): HttpURLConnection =
+    private fun open(
+        url: String,
+        accept: String,
+        connectTimeoutMs: Int = NORMAL_CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = NORMAL_READ_TIMEOUT_MS,
+    ): HttpURLConnection =
         (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 30_000
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
             setRequestProperty("Accept", accept)
             setRequestProperty("User-Agent", "PortraitGuard-Updater")
         }
